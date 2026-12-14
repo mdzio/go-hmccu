@@ -139,6 +139,8 @@ type Interconnector struct {
 	UseInternalPorts bool
 	IDPrefix         string
 	ServeErr         chan<- error
+	// additional interface processes (e.g. add-ons), connected via XML-RPC
+	CustomInterfaces []CustomInterface
 	// for callbacks from CCU interface processes
 	HostAddr   string
 	ServerURL  string
@@ -154,6 +156,13 @@ type Interconnector struct {
 // Start connects to the CCU and starts querying model and values. An additional
 // handler for XMLRPC ist registered at the DefaultServeMux.
 func (i *Interconnector) Start() {
+	// validate custom interfaces before starting anything
+	if err := ValidateCustomInterfaces(i.CustomInterfaces); err != nil {
+		// signal error, do not block
+		go func() { i.ServeErr <- err }()
+		return
+	}
+
 	// HM RPC dispatcher
 	dispatcher := NewDispatcher()
 	dispatcher.AddLogicLayer(i)
@@ -185,36 +194,10 @@ func (i *Interconnector) Start() {
 			port += 30000
 		}
 		addr := i.CCUAddr + ":" + strconv.Itoa(port) + cfg.path
-		iLog.Info("Creating interface client", "address", addr, "reGaHssId", cfg.reGaHssID)
-
-		// CUXD BIN-RPC or standard XML-RPC?
-		var caller xmlrpc.Caller
-		var regAddr, regID string
-		if cfg.cuxd {
-			// create BIN-RPC client
-			caller = &binrpc.Client{Addr: addr}
-			regAddr = "xmlrpc_bin://" + i.HostAddr + ":" + strconv.Itoa(i.BINRPCPort)
-			regID = cfg.reGaHssID // ID can not be customized with CUxD
-		} else {
-			// create standard XML-RPC client
-			caller = &xmlrpc.Client{Addr: addr}
-			regAddr = "http://" + i.HostAddr + ":" + strconv.Itoa(i.XMLRPCPort) + rpcPath
-			regID = i.IDPrefix + cfg.reGaHssID
-		}
-
-		// create client
-		cln := &DeviceLayerClient{
-			Name:   addr,
-			Caller: caller,
-		}
-		itf := &RegisteredClient{
-			DeviceLayerClient: cln,
-			RegistrationURL:   regAddr,
-			RegistrationID:    regID,
-			ReGaHssID:         cfg.reGaHssID,
-		}
-		itf.Setup()
-		i.clients[regID] = itf
+		i.addClient(addr, cfg.reGaHssID, cfg.cuxd)
+	}
+	for _, c := range i.CustomInterfaces {
+		i.addClient(c.Endpoint(i.CCUAddr), c.Name, false)
 	}
 
 	// register at the CCU interfaces
@@ -233,6 +216,41 @@ func (i *Interconnector) Start() {
 			}
 		}
 	}
+}
+
+// addClient creates a client for a CCU interface process. addr has the format
+// host:port[/path].
+func (i *Interconnector) addClient(addr, reGaHssID string, cuxd bool) {
+	iLog.Info("Creating interface client", "address", addr, "reGaHssId", reGaHssID)
+
+	// CUXD BIN-RPC or standard XML-RPC?
+	var caller xmlrpc.Caller
+	var regAddr, regID string
+	if cuxd {
+		// create BIN-RPC client
+		caller = &binrpc.Client{Addr: addr}
+		regAddr = "xmlrpc_bin://" + i.HostAddr + ":" + strconv.Itoa(i.BINRPCPort)
+		regID = reGaHssID // ID can not be customized with CUxD
+	} else {
+		// create standard XML-RPC client
+		caller = &xmlrpc.Client{Addr: addr}
+		regAddr = "http://" + i.HostAddr + ":" + strconv.Itoa(i.XMLRPCPort) + rpcPath
+		regID = i.IDPrefix + reGaHssID
+	}
+
+	// create client
+	cln := &DeviceLayerClient{
+		Name:   addr,
+		Caller: caller,
+	}
+	itf := &RegisteredClient{
+		DeviceLayerClient: cln,
+		RegistrationURL:   regAddr,
+		RegistrationID:    regID,
+		ReGaHssID:         reGaHssID,
+	}
+	itf.Setup()
+	i.clients[regID] = itf
 }
 
 // Stop disconnects from the CCU and releases ressources.
